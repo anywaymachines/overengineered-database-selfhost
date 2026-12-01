@@ -4,8 +4,8 @@ import { ADMIN_TOKEN, isUsingPlaceholderAdminToken, isUsingPlaceholderWriteToken
 import { GameEventsHandler } from './GameEventsHandler';
 import { DatabaseInteractions, type SavedPlayerFormat, type ParsedSlotFormatWithIndex, type ParsedSlotFormat } from './DatabaseInteractions';
 
-export type ErrorType = "OUT_OF_INDEX" | "NOT_FOUND" | "INCORRECT_TOKEN" | "INSERT_FAIL" | "CORRUPT_ROW";
-type ErrorCode = { error: string, err_type: ErrorType } | { status: string };
+export type ErrorType = "OUT_OF_INDEX" | "NOT_FOUND" | "INCORRECT_TOKEN" | "INSERT_FAIL" | "CORRUPT_ROW" | "CONFLICT";
+type ErrorCode = { error: string, err_type: ErrorType } | { status: string, hash?: string };
 type MigrationResult = { error: string, err_type: ErrorType } | { metadata: string, saves: string }
 
 type PlayerID = string;
@@ -164,6 +164,21 @@ export namespace HttpHandler
         const app = new Elysia();
         app.listen(port);
 
+        // beyond plain JSON, which every backend takes; the game uses what both sides support and reads a 404 as none
+        app.get(`/${base}/capabilities`, () => ({ ifUnchanged: true }));
+
+        // `ifUnchanged` is the hash of the row as the writer read it: anything written since wins, and this write is
+        // refused. The new row's hash comes back for the writer's next conditional write.
+        const commitSave = (save: ParsedSlotFormatWithIndex, ifUnchanged: string | undefined): ErrorCode =>
+        {
+            const written = DatabaseInteractions.insertSaveIfUnchanged(db, save, ifUnchanged);
+            if (written.result === "CONFLICT") return { error: "The slot changed since it was read", err_type: "CONFLICT" };
+            if (written.result === "FAIL") return { error: "Error while upserting save data", err_type: "INSERT_FAIL" };
+
+            dropCachedSave(save.playerID, save.index);
+            return { status: 'ok', hash: written.hash };
+        };
+
         // read player data by id
         app.get(`/${base}/player/:id`, ({ params: { id }, set }): ErrorCode | SavedPlayerFormat =>
         {
@@ -303,17 +318,14 @@ export namespace HttpHandler
             if (body.token !== WRITE_TOKEN) return { error: "Incorrect token", err_type: "INCORRECT_TOKEN" };
             if (!Object.keys(body.data).length) return { error: "Incorrect body data type", err_type: "INSERT_FAIL" };
 
-            const insertResult = DatabaseInteractions.insertSave(db, [body]);
-            if (insertResult === "FAIL") return { error: "Error while upserting save data", err_type: "INSERT_FAIL" };
-
-            dropCachedSave(body.playerID, body.index);
-            return { status: 'ok' };
+            return commitSave({ playerID: body.playerID, index: body.index, data: body.data }, body.ifUnchanged);
         }, {
             body: t.Object({
                 playerID: t.String(),
                 index: t.String(),
                 data: t.Record(t.String(), t.Any()),
                 token: t.String(),
+                ifUnchanged: t.Optional(t.String()),
             })
         });
 
@@ -380,12 +392,7 @@ export namespace HttpHandler
             }
 
             const assembled = { playerID: body.playerID, index: body.index, data } as ParsedSlotFormatWithIndex;
-            if (DatabaseInteractions.insertSave(db, [assembled]) === "FAIL") {
-                return { error: "Error while upserting save data", err_type: "INSERT_FAIL" };
-            }
-
-            dropCachedSave(body.playerID, body.index);
-            return { status: 'ok' };
+            return commitSave(assembled, body.ifUnchanged);
         }, {
             body: t.Object({
                 playerID: t.String(),
@@ -395,6 +402,7 @@ export namespace HttpHandler
                 parts: t.Number(),
                 data: t.String(),
                 token: t.String(),
+                ifUnchanged: t.Optional(t.String()),
             })
         });
 
